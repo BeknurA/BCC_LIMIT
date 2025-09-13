@@ -1,71 +1,85 @@
 # src/notification_generator.py
 import pandas as pd
-from .config import PUSH_TEMPLATES, get_random_template
+from .config import PUSH_TEMPLATES, PRODUCTS, BENEFIT_PARAMS
+from .utils import format_kzt
 
 
-def get_top_spend_category(client_data: pd.Series) -> str:
-    """Находит самую затратную категорию клиента из 'ежедневных'."""
-    daily_cats = {
-        'spend_Продукты питания': 'Продукты питания',
-        'spend_Кафе и рестораны': 'Кафе и рестораны',
-        'spend_Одежда и обувь': 'Одежда и обувь',
-        'spend_Развлечения': 'Развлечения',
-        'spend_Косметика и Парфюмерия': 'Косметика',
+def _get_relevant_context(row: pd.Series, product_id: str) -> str:
+    """
+    Находит лучший 'крючок' для персонализации в зависимости от продукта.
+    Это мозг нашего генератора. (УСТОЙЧИВАЯ ВЕРСИЯ)
+    """
+    # Для КАРТЫ ПУТЕШЕСТВЕННИКА
+    if product_id == 'travel_card':
+        travel_cats = {f"spend_{cat}": cat.lower() for cat in BENEFIT_PARAMS['travel_card']['categories']}
+        # Находим, какие из желаемых колонок реально существуют в данных клиента
+        existing_cats = [cat for cat in travel_cats.keys() if cat in row.index]
+        if existing_cats: # Если есть хотя бы одна из категорий
+            top_travel_spend = row[existing_cats].astype(float).nlargest(1)
+            if not top_travel_spend.empty and top_travel_spend.iloc[0] > 0:
+                return travel_cats[top_travel_spend.index[0]]
+
+    # Для ПРЕМИАЛЬНОЙ КАРТЫ
+    elif product_id == 'premium_card':
+        premium_cats = {f"spend_{cat}": cat.lower() for cat in BENEFIT_PARAMS['premium_card']['premium_categories']}
+        # Находим, какие из желаемых колонок реально существуют в данных клиента
+        existing_cats = [cat for cat in premium_cats.keys() if cat in row.index]
+        if existing_cats: # Если есть хотя бы одна из категорий
+            top_premium_spend = row[existing_cats].astype(float).nlargest(1)
+            if not top_premium_spend.empty and top_premium_spend.iloc[0] > 5000:
+                return f"стиль жизни и траты в категории «{premium_cats[top_premium_spend.index[0]]}»"
+        # Если релевантных трат нет, но баланс высокий, ссылаемся на него
+        if row.get('avg_monthly_balance_KZT', 0) > 500000:
+            return "высокий остаток на счете"
+
+    # Для КРЕДИТНОЙ КАРТЫ
+    elif product_id == 'credit_card':
+        currency_cols = ['spend_KZT', 'spend_USD', 'spend_EUR']
+        spend_cols = [col for col in row.index if col.startswith('spend_') and col not in currency_cols]
+        if spend_cols:
+            top_category = row[spend_cols].astype(float).nlargest(1).index[0].replace('spend_', '')
+            return top_category.lower()
+
+    # Для ИНВЕСТИЦИЙ
+    elif product_id == 'investment_account':
+        if row.get('avg_monthly_balance_KZT', 0) > 150000:
+             return "у вас есть свободные средства для роста"
+
+    # Если ничего не нашли, возвращаем общий контекст
+    return "стиль ваших финансов"
+
+def generate_push_notification(row: pd.Series) -> str:
+    """Генерирует финальное, гипер-персонализированное уведомление."""
+    product_id = row['product_id']
+    product_name = PRODUCTS.get(product_id, "наш новый продукт")
+    template = PUSH_TEMPLATES.get(product_id)
+
+    # Если для продукта нет шаблона, используем запасной
+    if not template:
+        return PUSH_TEMPLATES['fallback'].format(
+            name=row['name'].split()[0],
+            product_name=product_name
+        )
+
+    # --- Основная логика: собираем параметры для шаблона ---
+    params = {
+        "name": row['name'].split()[0],
+        "benefit": format_kzt(row.get('benefit_kzt', 0)),
+        "context": _get_relevant_context(row, product_id)
     }
 
-    top_category = "покупки"  # Значение по умолчанию
-    max_spend = 0
+    # Добавляем специфичные для продукта параметры, если они нужны в шаблоне
+    if product_id == 'premium_card':
+        params["cashback_rate"] = f"{BENEFIT_PARAMS['premium_card']['premium_cashback_rate']:.0%}"
 
-    for col, name in daily_cats.items():
-        if col in client_data and client_data[col] > max_spend:
-            max_spend = client_data[col]
-            top_category = name
-
-    return top_category
-
-
-def generate_push_notification_rule_based(client_data: pd.Series, product_id: str) -> str:
-    """
-    Собирает персонализированное уведомление из компонентных шаблонов.
-
-    Args:
-        client_data: Серия данных по одному клиенту.
-        product_id: Идентификатор рекомендованного продукта.
-
-    Returns:
-        Собранный текст уведомления.
-    """
     try:
-        # --- 1. Выбор Приветствия ---
-        client_name = client_data['name'].split()[0]
-        client_status = client_data['status']
-        greeting_templates = PUSH_TEMPLATES['greetings'].get(client_status, PUSH_TEMPLATES['greetings']['default'])
-        greeting = get_random_template(greeting_templates).format(name=client_name)
-
-        # --- 2. Выбор "Крючка" и Выгоды ---
-        product_templates = PUSH_TEMPLATES['products'][product_id]
-        hook = get_random_template(product_templates['hooks'])
-        benefit = get_random_template(product_templates['benefits'])
-
-        # *Особая логика для динамических шаблонов*
-        if product_id == 'cashback_card':
-            top_category = get_top_spend_category(client_data)
-            hook = hook.format(top_category=top_category.lower())  # "продукты питания"
-
-        # --- 3. Выбор Призыва к действию ---
-        cta = get_random_template(PUSH_TEMPLATES['ctas'])
-
-        # --- 4. Сборка финального уведомления ---
-        # Мы заботимся о правильных пробелах и знаках препинания
-        final_text = f"{greeting} {hook} {benefit} {cta}"
-
-        # Ограничим длину для реалистичности пуш-уведомления
-        return final_text[:220]  # Обычный лимит для пушей
-
+        # Заполняем шаблон собранными параметрами
+        return template.format(**params)
     except KeyError as e:
-        print(f"Ошибка: не найден ключ '{e}' в шаблонах для продукта '{product_id}'.")
-        # Возвращаем максимально общее уведомление в случае ошибки
-        return f"Здравствуйте, {client_data['name']}! У нас есть специальное предложение для вас. Узнайте больше в приложении."
-    except Exception as e:
-        print(f"Неизвестная ошибка при генерации уведомления: {e}")
-        return f"Здравствуйте, {client_data['name']}! Проверьте наши новые предложения в приложении."
+        # Если вдруг в шаблоне есть параметр, который мы не смогли вычислить,
+        # используем запасной вариант, чтобы избежать ошибки.
+        print(f"ПРЕДУПРЕЖДЕНИЕ: Для шаблона '{product_id}' не найден параметр {e}. Использован fallback.")
+        return PUSH_TEMPLATES['fallback'].format(
+            name=params["name"],
+            product_name=product_name
+        )
